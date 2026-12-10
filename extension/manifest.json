@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "ЕИС · Документы закупки",
   "description": "Скачивает документы ЕИС по очереди или одновременно, повторяет временно недоступные файлы и показывает прогресс в панели Chrome.",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "minimum_chrome_version": "116",
   "permissions": ["activeTab", "scripting", "storage", "sidePanel"],
   "icons": {"16": "icon16.png", "32": "icon32.png", "48": "icon48.png", "128": "icon128.png"},

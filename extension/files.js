@@ -99,6 +99,21 @@
     }
   }
 
+  function filenameFamily(name) {
+    return name.normalize('NFC').toLowerCase().replace(/(?:\s*\(\d+\)|\[\d+\])+(?=\.[^.]+$|$)/g, '');
+  }
+
+  async function sameBytes(left, right) {
+    if (left.size !== right.size) return false;
+    const block = 1024 * 1024;
+    for (let offset = 0; offset < left.size; offset += block) {
+      const [a, b] = await Promise.all([left, right].map(file => file.slice(offset, offset + block).arrayBuffer()));
+      const other = new Uint8Array(b);
+      if (new Uint8Array(a).some((byte, i) => byte !== other[i])) return false;
+    }
+    return true;
+  }
+
   function retryTime(value) {
     if (!value) return 0;
     if (/^\d+$/.test(value.trim())) return Date.now() + Number(value) * 1000;
@@ -163,46 +178,56 @@
         throw Object.assign(new Error(session ? 'ЕИС запросила проверку. Откройте ЕИС в соседней вкладке, пройдите проверку и продолжите.' :
           'ЕИС вернула веб-страницу вместо файла.'), {session});
       }
-      handle = await navigator.locks.request('eis-reserve-filename', () => {
+      const family = filenameFamily(name);
+      return await navigator.locks.request('eis-save:' + family, {signal: controller.signal}, async () => {
         controller.signal.throwIfAborted();
-        return getAvailableHandle(folder, name);
+        handle = await getAvailableHandle(folder, name);
+        writer = await handle.createWritable();
+        // Limit disk calls on small network chunks and keep memory bounded per active file.
+        const blockSize = 512 * 1024;
+        let buffer, used = 0;
+        async function append(chunk) {
+          while (chunk.length) {
+            if (!used && chunk.length >= blockSize) { await writer.write(chunk); return; }
+            buffer ??= new Uint8Array(blockSize);
+            const take = Math.min(chunk.length, blockSize - used);
+            buffer.set(chunk.subarray(0, take), used);
+            used += take;
+            chunk = chunk.subarray(take);
+            if (used === blockSize) { await writer.write(buffer); used = 0; }
+          }
+        }
+        for (const chunk of prefix) await append(chunk);
+        progress(received, total);
+        while (!ended) {
+          watch();
+          const part = await reader.read();
+          ended = part.done;
+          if (!ended) {
+            await append(part.value);
+            received += part.value.byteLength;
+            progress(received, total);
+          }
+        }
+        clearTimeout(timer);
+        controller.signal.throwIfAborted();
+        if (total && total !== received) throw Object.assign(new Error('Размер файла отличается от размера в ответе ЕИС.'), {retryable:true});
+        if (used) await writer.write(buffer.subarray(0, used));
+        controller.signal.throwIfAborted();
+        await writer.close();
+        committed = true;
+        const file = await handle.getFile();
+        for await (const other of folder.values()) {
+          if (other.kind !== 'file' || other.name === handle.name || filenameFamily(other.name) !== family) continue;
+          const previous = await other.getFile();
+          if (await sameBytes(file, previous)) {
+            // Remove only the new copy created by this request.
+            await folder.removeEntry(handle.name);
+            return {name: other.name, size: previous.size, modified: previous.lastModified};
+          }
+        }
+        return {name: handle.name, size: file.size, modified: file.lastModified};
       });
-      writer = await handle.createWritable();
-      // Limit disk calls on small network chunks and keep memory bounded per active file.
-      const blockSize = 512 * 1024;
-      let buffer, used = 0;
-      async function append(chunk) {
-        while (chunk.length) {
-          if (!used && chunk.length >= blockSize) { await writer.write(chunk); return; }
-          buffer ??= new Uint8Array(blockSize);
-          const take = Math.min(chunk.length, blockSize - used);
-          buffer.set(chunk.subarray(0, take), used);
-          used += take;
-          chunk = chunk.subarray(take);
-          if (used === blockSize) { await writer.write(buffer); used = 0; }
-        }
-      }
-      for (const chunk of prefix) await append(chunk);
-      progress(received, total);
-      while (!ended) {
-        watch();
-        const part = await reader.read();
-        ended = part.done;
-        if (!ended) {
-          await append(part.value);
-          received += part.value.byteLength;
-          progress(received, total);
-        }
-      }
-      clearTimeout(timer);
-      controller.signal.throwIfAborted();
-      if (total && total !== received) throw Object.assign(new Error('Размер файла отличается от размера в ответе ЕИС.'), {retryable:true});
-      if (used) await writer.write(buffer.subarray(0, used));
-      controller.signal.throwIfAborted();
-      await writer.close();
-      committed = true;
-      const file = await handle.getFile();
-      return {name: handle.name, size: file.size, modified: file.lastModified};
     } finally {
       clearTimeout(timer);
       signal?.removeEventListener('abort', stop);
