@@ -5,6 +5,26 @@
   const fileSuffix = /\.(?:pdf|docx?|xlsx?|pptx?|od[st]|rtf|txt|csv|zip|rar|7z|xml|xsd|html?|sig|p7s|tiff?|jpe?g|png|dwg|ifc|gml|gsfx?|gz|\d{3})$/i;
   const cleanText = value => (value || '').replace(/\s+/g, ' ').trim();
 
+  function linkKey(url) {
+    const copy = new URL(url);
+    copy.hash = '';
+    const path = copy.pathname;
+    const uuid = /^[a-f\d]{32}$|^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i;
+    const is223 = path === '/223/purchase/public/download/download.html';
+    const is44 = /^\/44fz\/filestore\/public\/[^/]+\/download\/.+\/file\.html$/i.test(path);
+    if (is223 || is44) {
+      for (const param of [...copy.searchParams.keys()]) {
+        if (/^(?:_|utm_(?:source|medium|campaign|term|content))$/i.test(param)) copy.searchParams.delete(param);
+      }
+      for (const param of ['guid', 'uid']) {
+        const values = copy.searchParams.getAll(param);
+        if (values.length === 1 && uuid.test(values[0])) copy.searchParams.set(param, values[0].toLowerCase());
+      }
+    }
+    copy.searchParams.sort();
+    return copy.href;
+  }
+
   function collect() {
     const files = new Map();
     const reg = new URL(location.href).searchParams;
@@ -42,10 +62,13 @@
         const canonical = new URL(url);
         canonical.searchParams.sort();
         const uid = url.searchParams.get('uid');
-        const key = uid && /^[0-9a-f-]{16,}$/i.test(uid) ? path + '?uid=' + uid.toLowerCase() : canonical.href;
+        const oldKey = uid && /^[0-9a-f-]{16,}$/i.test(uid) ? path + '?uid=' + uid.toLowerCase() : canonical.href;
+        const key = linkKey(url);
         const previous = files.get(key);
+        const oldKeys = previous?.oldKeys || [];
+        if ((!uid || canonical.searchParams.size === 1) && !oldKeys.includes(oldKey)) oldKeys.push(oldKey);
         if (!previous || (!fileSuffix.test(previous.name) && fileSuffix.test(name))) {
-          files.set(key, {key, url: url.href, name: name || 'Вложение ' + (files.size + 1)});
+          files.set(key, {key, oldKeys, url: url.href, name: name || 'Вложение ' + (files.size + 1)});
         }
         break;
       }
@@ -121,7 +144,11 @@
     return Number.isFinite(time) ? time : 0;
   }
 
-  async function download(item, folder, progress, signal) {
+  function digest(headers) {
+    return /(?:^|,)\s*(sha-256=:[A-Za-z0-9+/]{43}=:)(?=\s*(?:,|$))/i.exec(headers.get('Content-Digest') || '')?.[1] || '';
+  }
+
+  async function download(item, folder, progress, signal, known = []) {
     const controller = new AbortController();
     const stop = () => controller.abort(signal.reason);
     if (signal?.aborted) throw signal.reason;
@@ -133,6 +160,26 @@
     }
     try {
       watch();
+      if (known.length) {
+        const head = await fetch(item.url, {method:'HEAD', credentials:'same-origin', cache:'no-store', signal:controller.signal}).catch(() => {
+          controller.signal.throwIfAborted();
+          return null;
+        });
+        if (head?.status === 429 || head?.status === 503) {
+          throw Object.assign(new Error('ЕИС вернула HTTP ' + head.status + '.'), {
+            httpStatus: head.status, retryable:true, retryAt:retryTime(head.headers.get('Retry-After'))
+          });
+        }
+        if (head?.status === 200 && new URL(head.url).origin === location.origin && !/html/i.test(head.headers.get('Content-Type') || '')) {
+          const hash = digest(head.headers);
+          const target = new URL(head.url);
+          const identified = ['id','uid','guid'].some(key => /^[\da-f-]+$/i.test(target.searchParams.get(key) || ''));
+          const match = known.find(entry => (hash && entry.digest === hash) ||
+            (identified && entry.source === linkKey(head.url) && !(hash && entry.digest && hash !== entry.digest)));
+          if (match && await stillSaved(folder, match)) return match;
+        }
+        watch();
+      }
       const res = await fetch(item.url, {credentials: 'same-origin', cache: 'no-store', signal: controller.signal});
       if (!res.ok) {
         const error = new Error('ЕИС вернула HTTP ' + res.status + '.');
@@ -179,6 +226,7 @@
           'ЕИС вернула веб-страницу вместо файла.'), {session});
       }
       const family = filenameFamily(name);
+      const identity = {source:linkKey(res.url), digest:digest(res.headers)};
       return await navigator.locks.request('eis-save:' + family, {signal: controller.signal}, async () => {
         controller.signal.throwIfAborted();
         handle = await getAvailableHandle(folder, name);
@@ -223,10 +271,10 @@
           if (await sameBytes(file, previous)) {
             // Remove only the new copy created by this request.
             await folder.removeEntry(handle.name);
-            return {name: other.name, size: previous.size, modified: previous.lastModified};
+            return {...identity, name: other.name, size: previous.size, modified: previous.lastModified};
           }
         }
-        return {name: handle.name, size: file.size, modified: file.lastModified};
+        return {...identity, name: handle.name, size: file.size, modified: file.lastModified};
       });
     } finally {
       clearTimeout(timer);
@@ -253,5 +301,5 @@
       throw error;
     }
   }
-  globalThis.eisDocumentsFiles = {collect, download, stillSaved};
+  globalThis.eisDocumentsFiles = {collect, download, stillSaved, filenameFamily};
 })();

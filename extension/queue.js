@@ -27,6 +27,14 @@
   function scan() {
     const old = new Map(state.items.map(item => [item.key, item]));
     const batch = api.collect();
+    const seenNames = new Set();
+    state.repeatedNames = batch.items.some(item => {
+      if (!/\.[a-z0-9]{1,8}$/i.test(item.name)) return false;
+      const family = api.filenameFamily(item.name);
+      if (seenNames.has(family)) return true;
+      seenNames.add(family);
+      return false;
+    });
     state.number = batch.number || '';
     state.items = batch.items.map(item => ({...item, checked: old.get(item.key)?.checked ?? true,
       done: old.get(item.key)?.done ?? false, phase: old.get(item.key)?.phase || '', detail: old.get(item.key)?.detail || ''}));
@@ -55,9 +63,24 @@
     const selected = state.items.filter(item => item.checked);
     const prefix = 'eis:' + (state.number || location.pathname + location.search) + ':';
     const limitKey = 'eis:retry:' + location.hostname;
-    const saved = await chrome.storage.local.get([...selected.map(item => prefix + item.key), limitKey]);
+    const saved = await chrome.storage.local.get([...selected.flatMap(item => [item.key, ...(item.oldKeys || [])].map(key => prefix + key)), limitKey]);
+    const knownByName = new Map();
+    const familyOf = item => api.filenameFamily(item.name);
+    function remember(item, record) {
+      const family = familyOf(item);
+      if (!knownByName.has(family)) knownByName.set(family, []);
+      knownByName.get(family).push(record);
+    }
     for (const item of selected) {
-      item.done = await api.stillSaved(folder, saved[prefix + item.key]);
+      item.done = false;
+      for (const key of [item.key, ...(item.oldKeys || [])]) {
+        const record = saved[prefix + key];
+        if (record && await api.stillSaved(folder, record)) {
+          item.done = true;
+          remember(item, record);
+          break;
+        }
+      }
       item.phase = item.done ? 'saved' : '';
       item.detail = '';
     }
@@ -111,7 +134,8 @@
           entry.bytes = bytes;
           entry.total = total;
           progress();
-        }, group.signal);
+        }, group.signal, knownByName.get(familyOf(item)));
+        remember(item, record);
         item.done = true;
         item.phase = 'saved';
         item.detail = '';
@@ -172,7 +196,18 @@
       publish();
     }
     if (parallel) {
-      const results = await Promise.allSettled(pending.map(processFile));
+      const groups = new Map();
+      for (const item of pending) {
+        const family = familyOf(item);
+        if (!groups.has(family)) groups.set(family, []);
+        groups.get(family).push(item);
+      }
+      const results = await Promise.allSettled([...groups.values()].map(async items => {
+        for (const item of items) {
+          if (state.pausing || blocker) break;
+          await processFile(item);
+        }
+      }));
       const unexpected = results.find(result => result.status === 'rejected');
       if (unexpected) throw unexpected.reason;
     } else {
@@ -239,6 +274,17 @@
       }
       if (state.busy) return;
       if (message.type === 'scan') scan();
+      if (message.type === 'onePerName') {
+        const seen = new Set();
+        let removed = 0;
+        for (const item of state.items) {
+          if (!item.checked || !/\.[a-z0-9]{1,8}$/i.test(item.name)) continue;
+          const family = api.filenameFamily(item.name);
+          if (seen.has(family)) { item.checked = false; removed++; }
+          seen.add(family);
+        }
+        report('Снято отметок: ' + removed + '. Проверьте версии перед загрузкой.');
+      }
       if (message.type === 'mode') { state.parallel = message.parallel === true; publish(); }
       if (message.type === 'delay' && validDelay(message.value)) {
         setDelay(message.value).then(publish).catch(error => report(error.message, true));
