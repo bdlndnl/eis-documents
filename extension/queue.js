@@ -27,14 +27,6 @@
   function scan() {
     const old = new Map(state.items.map(item => [item.key, item]));
     const batch = api.collect();
-    const seenNames = new Set();
-    state.repeatedNames = batch.items.some(item => {
-      if (!/\.[a-z0-9]{1,8}$/i.test(item.name)) return false;
-      const family = api.filenameFamily(item.name);
-      if (seenNames.has(family)) return true;
-      seenNames.add(family);
-      return false;
-    });
     state.number = batch.number || '';
     state.items = batch.items.map(item => ({...item, checked: old.get(item.key)?.checked ?? true,
       done: old.get(item.key)?.done ?? false, phase: old.get(item.key)?.phase || '', detail: old.get(item.key)?.detail || ''}));
@@ -75,7 +67,7 @@
       item.done = false;
       for (const key of [item.key, ...(item.oldKeys || [])]) {
         const record = saved[prefix + key];
-        if (record && await api.stillSaved(folder, record)) {
+        if (record && api.matchesSavedLabel(item.name, record) && await api.stillSaved(folder, record)) {
           item.done = true;
           remember(item, record);
           break;
@@ -140,7 +132,7 @@
         item.phase = 'saved';
         item.detail = '';
         finishedBytes += record.size;
-        await chrome.storage.local.set({[prefix + item.key]:record});
+        await chrome.storage.local.set({[prefix + item.key]:{...record, label:item.name}});
       } finally {
         lastFinish = Date.now();
         active.delete(item.key);
@@ -274,17 +266,6 @@
       }
       if (state.busy) return;
       if (message.type === 'scan') scan();
-      if (message.type === 'onePerName') {
-        const seen = new Set();
-        let removed = 0;
-        for (const item of state.items) {
-          if (!item.checked || !/\.[a-z0-9]{1,8}$/i.test(item.name)) continue;
-          const family = api.filenameFamily(item.name);
-          if (seen.has(family)) { item.checked = false; removed++; }
-          seen.add(family);
-        }
-        report('Снято отметок: ' + removed + '. Проверьте версии перед загрузкой.');
-      }
       if (message.type === 'mode') { state.parallel = message.parallel === true; publish(); }
       if (message.type === 'delay' && validDelay(message.value)) {
         setDelay(message.value).then(publish).catch(error => report(error.message, true));

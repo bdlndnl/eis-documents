@@ -123,7 +123,17 @@
   }
 
   function filenameFamily(name) {
-    return name.normalize('NFC').toLowerCase().replace(/(?:\s*\(\d+\)|\[\d+\])+(?=\.[^.]+$|$)/g, '');
+    return name.normalize('NFC').toLowerCase();
+  }
+
+  function matchesSavedLabel(label, record) {
+    if (record.label !== undefined) return label === record.label;
+    // Older versions could point a numbered attachment at a sibling's local file.
+    const expected = filenameFamily(safeName(label));
+    const actual = filenameFamily(record.name);
+    const counter = /(?:\s*\(\d+\)|\[\d+\])+(?=\.[^.]+$|$)/g;
+    return expected === actual || expected.replace(counter, '') !== actual.replace(counter, '') ||
+      actual.replace(/ \([1-9]\d*\)(?=\.[^.]+$|$)/, '') === expected;
   }
 
   async function sameBytes(left, right) {
@@ -194,7 +204,7 @@
       const disposition = res.headers.get('Content-Disposition') || '';
       const mime = res.headers.get('Content-Type') || '';
       const suggested = headerName(disposition);
-      const useLabel = fileSuffix.test(item.name) && (!fileSuffix.test(suggested) || /^(?:file|download)\.html?$/i.test(suggested) ||
+      const useLabel = fileSuffix.test(item.name) && (/(?:\(\d+\)|\[\d+\])(?=\.[^.]+$)/.test(item.name) || !fileSuffix.test(suggested) || /^(?:file|download)\.html?$/i.test(suggested) ||
         (/[\u0080-\u00ff\ufffd]/.test(suggested) && /[а-яё]/i.test(item.name)));
       const name = safeName(useLabel ? item.name : suggested || item.name);
       const attachedHtml = /\battachment\b/i.test(disposition) && /\.html?$/i.test(name);
@@ -225,57 +235,55 @@
         throw Object.assign(new Error(session ? 'ЕИС запросила проверку. Откройте ЕИС в соседней вкладке, пройдите проверку и продолжите.' :
           'ЕИС вернула веб-страницу вместо файла.'), {session});
       }
-      const family = filenameFamily(name);
       const identity = {source:linkKey(res.url), digest:digest(res.headers)};
-      return await navigator.locks.request('eis-save:' + family, {signal: controller.signal}, async () => {
-        controller.signal.throwIfAborted();
-        handle = await getAvailableHandle(folder, name);
-        writer = await handle.createWritable();
-        // Limit disk calls on small network chunks and keep memory bounded per active file.
-        const blockSize = 512 * 1024;
-        let buffer, used = 0;
-        async function append(chunk) {
-          while (chunk.length) {
-            if (!used && chunk.length >= blockSize) { await writer.write(chunk); return; }
-            buffer ??= new Uint8Array(blockSize);
-            const take = Math.min(chunk.length, blockSize - used);
-            buffer.set(chunk.subarray(0, take), used);
-            used += take;
-            chunk = chunk.subarray(take);
-            if (used === blockSize) { await writer.write(buffer); used = 0; }
-          }
+      // A generated collision suffix can also be another attachment's literal name.
+      handle = await navigator.locks.request('eis-allocate-file', {signal: controller.signal},
+        () => getAvailableHandle(folder, name));
+      writer = await handle.createWritable();
+      // Limit disk calls on small network chunks and keep memory bounded per active file.
+      const blockSize = 512 * 1024;
+      let buffer, used = 0;
+      async function append(chunk) {
+        while (chunk.length) {
+          if (!used && chunk.length >= blockSize) { await writer.write(chunk); return; }
+          buffer ??= new Uint8Array(blockSize);
+          const take = Math.min(chunk.length, blockSize - used);
+          buffer.set(chunk.subarray(0, take), used);
+          used += take;
+          chunk = chunk.subarray(take);
+          if (used === blockSize) { await writer.write(buffer); used = 0; }
         }
-        for (const chunk of prefix) await append(chunk);
-        progress(received, total);
-        while (!ended) {
-          watch();
-          const part = await reader.read();
-          ended = part.done;
-          if (!ended) {
-            await append(part.value);
-            received += part.value.byteLength;
-            progress(received, total);
-          }
+      }
+      for (const chunk of prefix) await append(chunk);
+      progress(received, total);
+      while (!ended) {
+        watch();
+        const part = await reader.read();
+        ended = part.done;
+        if (!ended) {
+          await append(part.value);
+          received += part.value.byteLength;
+          progress(received, total);
         }
-        clearTimeout(timer);
-        controller.signal.throwIfAborted();
-        if (total && total !== received) throw Object.assign(new Error('Размер файла отличается от размера в ответе ЕИС.'), {retryable:true});
-        if (used) await writer.write(buffer.subarray(0, used));
-        controller.signal.throwIfAborted();
-        await writer.close();
-        committed = true;
-        const file = await handle.getFile();
-        for await (const other of folder.values()) {
-          if (other.kind !== 'file' || other.name === handle.name || filenameFamily(other.name) !== family) continue;
-          const previous = await other.getFile();
-          if (await sameBytes(file, previous)) {
-            // Remove only the new copy created by this request.
-            await folder.removeEntry(handle.name);
-            return {...identity, name: other.name, size: previous.size, modified: previous.lastModified};
-          }
+      }
+      clearTimeout(timer);
+      controller.signal.throwIfAborted();
+      if (total && total !== received) throw Object.assign(new Error('Размер файла отличается от размера в ответе ЕИС.'), {retryable:true});
+      if (used) await writer.write(buffer.subarray(0, used));
+      controller.signal.throwIfAborted();
+      await writer.close();
+      committed = true;
+      const file = await handle.getFile();
+      for (const entry of known) {
+        if (entry.name === handle.name || !await stillSaved(folder, entry)) continue;
+        const previous = await (await folder.getFileHandle(entry.name)).getFile();
+        if (await sameBytes(file, previous)) {
+          // Remove only the new copy created by this request.
+          await folder.removeEntry(handle.name);
+          return {...identity, name: entry.name, size: previous.size, modified: previous.lastModified};
         }
-        return {...identity, name: handle.name, size: file.size, modified: file.lastModified};
-      });
+      }
+      return {...identity, name: handle.name, size: file.size, modified: file.lastModified};
     } finally {
       clearTimeout(timer);
       signal?.removeEventListener('abort', stop);
@@ -301,5 +309,5 @@
       throw error;
     }
   }
-  globalThis.eisDocumentsFiles = {collect, download, stillSaved, filenameFamily};
+  globalThis.eisDocumentsFiles = {collect, download, stillSaved, matchesSavedLabel, filenameFamily};
 })();

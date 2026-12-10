@@ -4,7 +4,7 @@ const fs = require('node:fs');
 const vm = require('node:vm');
 const path = require('node:path');
 
-test('concurrent aliases reuse identical files and retain same-size revisions', async () => {
+test('only compare revisions of the same source name and preserve numbered attachments', async () => {
   const handles = new Map(), locks = new Map();
   const original = Buffer.alloc(1048599, 4), revision = Buffer.from(original);
   revision[revision.length - 1] = 5;
@@ -38,14 +38,21 @@ test('concurrent aliases reuse identical files and retain same-size revisions', 
       return response;
     }};
   vm.runInNewContext(fs.readFileSync(path.join(__dirname,'../extension/files.js'),'utf8'),ctx);
-  const download = (name, id) => ctx.eisDocumentsFiles.download({name,url:'https://example.test/'+id},folder,()=>{});
+  const download = (name, id, known) => ctx.eisDocumentsFiles.download({name,url:'https://example.test/'+id},folder,()=>{},undefined,known);
   const first = await download('Том.part1.rar','1');
-  const results = await Promise.all(['Том.part1.rar','Том.part1 (1).rar','Том.part1[1].rar'].map((name,i)=>download(name,i+2)));
-  assert(results.every(row=>row.name===first.name));
-  const changed = await download('Том.part1.rar','revision');
+  assert.equal((await download('Том.part1.rar','2',[first])).name,first.name);
+  const changed = await download('Том.part1.rar','revision',[first]);
   assert.equal(changed.name,'Том.part1 (1).rar');
-  assert.equal((await download('Том.part1.rar','revision')).name,changed.name);
+  assert.equal((await download('Том.part1.rar','revision',[first,changed])).name,changed.name);
   assert.equal(handles.size,2);
   assert.deepEqual(Buffer.from(await (await handles.get(first.name).getFile()).arrayBuffer()),original);
   assert.deepEqual(Buffer.from(await (await handles.get(changed.name).getFile()).arrayBuffer()),revision);
+  const names = ['Этап 2, Этап 3(15).zip','Этап 2, Этап 3(16).zip','Этап 2, Этап 3 [1].zip'];
+  const api = ctx.eisDocumentsFiles;
+  assert.equal(new Set(names.map(api.filenameFamily)).size,names.length);
+  const results = await Promise.all(names.map((name,i)=>download(name,'stage-'+i)));
+  assert.deepEqual(results.map(record=>record.name),names);
+  assert.equal(handles.size,2+names.length);
+  assert.equal(api.matchesSavedLabel(names[0],{name:names[1]}),false);
+  assert.equal(api.matchesSavedLabel(names[0],{name:names[0]}),true);
 });

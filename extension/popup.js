@@ -23,7 +23,6 @@ function showProgress() {
     (t.speed ? ' · ' + mib(t.speed) + ' МиБ/с' : '');
 }
 function render() {
-  el('one-per-name').hidden = !state.repeatedNames || state.busy;
   el('initial').hidden = true;
   el('controls').hidden = false;
   el('hint').textContent = state.folder ? 'Оставьте вкладку ЕИС открытой до конца загрузки.' : 'Для сохранения выберите отдельную папку, например «Загрузки → Закупки».';
@@ -69,7 +68,6 @@ function render() {
 }
 el('all').onchange = () => port.postMessage({type:'check', key:null, checked:el('all').checked});
 el('rescan').onclick = () => port.postMessage({type:'scan'});
-el('one-per-name').onclick = () => port.postMessage({type:'onePerName'});
 el('pause').onclick = () => port.postMessage({type:'pause'});
 el('mode').onchange = () => {
   el('delay-label').textContent = el('mode').value === 'parallel' ? 'Между стартами, мс' : 'После файла, мс';

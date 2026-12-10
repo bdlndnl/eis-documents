@@ -8,7 +8,6 @@
 <div class="options"><label>Режим<select id="mode"><option value="parallel">Параллельно с интервалом</option><option value="serial">По очереди</option></select></label>
 <label><span id="delay-label">Между стартами, мс</span><input id="delay" type="number" min="1" max="600000" step="1" required value="500"></label></div>
 <div class="listbar"><label><input id="all" type="checkbox" aria-label="Выбрать все файлы"><span id="summary"></span></label><button id="rescan">Обновить список</button></div>
-<button id="one-per-name" hidden title="Оставить первый выбранный файл каждого имени. Одноимённые редакции могут отличаться.">Оставить по одному на имя</button>
 <ul id="list" aria-label="Файлы закупки"></ul>
 <footer><div id="status" role="status"></div><div id="meter" hidden><progress id="progress"></progress><span id="speed"></span></div>
 <div class="bottom"><span id="hint">Для сохранения выберите отдельную папку, например «Загрузки → Закупки».</span><button id="start" class="primary">Скачать в папку…</button><button id="pause" hidden>Пауза</button></div></footer>
